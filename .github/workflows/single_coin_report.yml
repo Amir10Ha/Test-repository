@@ -1,0 +1,69 @@
+name: Single Coin Report
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: single-coin-report
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            modules
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Clone مخزن سوم
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
+          THIRD_REPO: ${{ secrets.THIRD_REPO }}
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse "https://x-access-token:${GH_TOKEN}@github.com/${THIRD_REPO}.git" /tmp/third_repo
+          git -C /tmp/third_repo sparse-checkout set single_coin_aggregated single_coin_reports
+
+      - name: ساخت گزارش
+        env:
+          RESULTS_PASSWORD: ${{ secrets.RESULTS_PASSWORD || secrets.DATA_PASSWORD }}
+        run: |
+          python modules/single_coin_report.py --input /tmp/third_repo/single_coin_aggregated --output /tmp/reports
+
+      - name: فشرده‌سازی، رمزنگاری و push
+        if: ${{ !cancelled() }}
+        env:
+          RESULTS_PASSWORD: ${{ secrets.RESULTS_PASSWORD || secrets.DATA_PASSWORD }}
+        run: |
+          [ -d /tmp/reports ] || exit 0
+          tar -czf /tmp/reports.tar.gz -C /tmp reports
+          node -e "
+            const crypto=require('crypto'),fs=require('fs');
+            const key=crypto.scryptSync(process.env.RESULTS_PASSWORD,'salt',32),iv=crypto.randomBytes(16);
+            const c=crypto.createCipheriv('aes-256-cbc',key,iv);
+            fs.writeFileSync('/tmp/reports.tar.gz.enc',Buffer.concat([iv,c.update(fs.readFileSync('/tmp/reports.tar.gz')),c.final()]));
+          "
+          cd /tmp/third_repo
+          mkdir -p single_coin_reports
+          rm -f single_coin_reports/reports.tar.gz.enc*
+          if [ "$(stat -c%s /tmp/reports.tar.gz.enc)" -gt $((90*1024*1024)) ]; then
+            7z a -mx0 -v90m single_coin_reports/reports.tar.gz.enc.7z /tmp/reports.tar.gz.enc
+          else
+            cp /tmp/reports.tar.gz.enc single_coin_reports/
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "actions@github.com"
+          git add -A single_coin_reports
+          git commit -m "single coin report (run ${{ github.run_id }})"
+          for attempt in $(seq 1 10); do
+            if git pull --rebase && git push; then exit 0; fi
+            sleep $((RANDOM % 10 + 3))
+          done
+          exit 1
