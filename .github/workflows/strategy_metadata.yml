@@ -1,0 +1,135 @@
+name: Strategy Metadata
+
+on:
+  workflow_dispatch:
+    inputs:
+      strategies:
+        description: "نام استراتژی‌ها (فاصله یا ویرگول). خالی = missing_metadata.flag"
+        required: false
+        type: string
+
+concurrency:
+  group: strategy-metadata
+  cancel-in-progress: false
+
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone third repository
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
+          THIRD_REPO: ${{ secrets.THIRD_REPO }}
+        run: |
+          git clone --depth 1 https://x-access-token:${GH_TOKEN}@github.com/${THIRD_REPO}.git /tmp/third_repo
+          cd /tmp/third_repo
+          git config user.name "github-actions[bot]"
+          git config user.email "actions@github.com"
+
+      - name: ساخت متادیتا و push
+        env:
+          STRATEGIES_INPUT: ${{ inputs.strategies }}
+        run: |
+          set -uo pipefail
+          cd /tmp/third_repo
+
+          # ورودی: نام‌ها با خط جدید، فاصله یا ویرگول جدا می‌شوند (نام‌ها فاصله ندارند)
+          mapfile -t NAMES < <(printf '%s' "$STRATEGIES_INPUT" | tr ', \t\r' '\n\n\n\n' | sed '/^$/d')
+          if [ "${#NAMES[@]}" -eq 0 ] && [ -f missing_metadata.flag ]; then
+            echo "ℹ️ ورودی خالی است؛ نام‌ها از missing_metadata.flag خوانده می‌شوند."
+            mapfile -t NAMES < <(tr -d '\r' < missing_metadata.flag | sed '/^$/d')
+          fi
+          if [ "${#NAMES[@]}" -eq 0 ]; then echo "ℹ️ استراتژی‌ای برای پردازش نیست."; exit 0; fi
+
+          : > /tmp/done.list
+          FAILED=()
+          for RAW in "${NAMES[@]}"; do
+            BASE_STRAT=$(printf '%s' "${RAW%.js}" | sed -E 's/_(1m|5m|15m|30m|1h|4h|24h)$//')
+            if ! [[ "$BASE_STRAT" =~ ^[A-Za-z0-9_+.=-]+$ ]]; then
+              echo "❌ نام نامعتبر: $RAW"; FAILED+=("$RAW"); continue
+            fi
+            echo "📥 $BASE_STRAT"
+            JS_FILE="strategies/${BASE_STRAT}.js"
+            META_FILE="strategies/${BASE_STRAT}/1.json"
+
+            if [ -f "$JS_FILE" ]; then
+              mkdir -p "strategies/${BASE_STRAT}"
+              node -e "
+                const fs = require('fs');
+                const jsContent = fs.readFileSync('$JS_FILE', 'utf8');
+                let move_percents = [];
+                let source = 'none';
+                const stagesMatch = jsContent.match(/stopLossStages\s*[:=]\s*\[([\s\S]*?)\]/);
+                if (stagesMatch) {
+                  const mpMatches = [...stagesMatch[1].matchAll(/movePercent\s*:\s*([\d.]+)/g)];
+                  if (mpMatches.length > 0) { move_percents = mpMatches.map(m => parseFloat(m[1])); source = 'stopLossStages'; }
+                }
+                if (move_percents.length === 0) {
+                  const mmArr = jsContent.match(/movePercent\s*[:=]\s*\[(.*?)\]/s);
+                  if (mmArr) {
+                    const numbers = mmArr[1].match(/[\d.]+/g);
+                    if (numbers && numbers.length > 0) { move_percents = numbers.map(Number); source = 'movePercent_direct'; }
+                  }
+                }
+                if (move_percents.length === 0) { source = 'empty_fallback'; }
+                console.log('منبع move_percents: ' + source);
+                console.log('move_percents استخراج‌شده (' + move_percents.length + ' عنصر): ' + JSON.stringify(move_percents));
+
+                let stop_loss = null;
+                let sl_source = 'none';
+                let slMatch = jsContent.match(/stopLossInitial\s*[:=]\s*(-?[\d.]+)/);
+                if (slMatch) { stop_loss = parseFloat(slMatch[1]); sl_source = 'stopLossInitial_direct'; }
+                else {
+                  const slFormulaMatch = jsContent.match(/stopLoss\s*:\s*close\s*\*\s*([\d.]+)/);
+                  if (slFormulaMatch) {
+                    const multiplier = parseFloat(slFormulaMatch[1]);
+                    stop_loss = parseFloat(((1 - multiplier) * 100).toFixed(6));
+                    sl_source = 'stopLoss_close_formula';
+                  }
+                }
+                if (stop_loss === null) { sl_source = 'none'; console.log('حد ضرر اولیه ثابت در .js یافت نشد (احتمالا حد ضرر پویا) -> stop_loss_initial = null و هیچ مقدار پیش‌فرضی جایگزین نمی‌شود'); }
+                console.log('منبع stop_loss_initial: ' + sl_source);
+                console.log('stop_loss_initial از .js خوانده شد: ' + stop_loss);
+                let max_move = move_percents.length ? move_percents[move_percents.length-1] : null;
+                const meta = { move_percents: move_percents, stop_loss_initial: stop_loss, max_move_percent: max_move };
+                fs.writeFileSync('$META_FILE', JSON.stringify(meta, null, 2));
+              "
+              if [ $? -ne 0 ] || [ ! -s "$META_FILE" ]; then
+                echo "❌ ساخت 1.json ناموفق بود: $BASE_STRAT"; FAILED+=("$BASE_STRAT"); continue
+              fi
+            elif [ -f "$META_FILE" ] && node -e 'process.exit("stop_loss_initial" in JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))?0:1)' "$META_FILE"; then
+              echo "ℹ️ فایل .js نیست؛ 1.json موجود معتبر است."
+            else
+              echo "❌ نه $JS_FILE و نه 1.json معتبر یافت نشد."; FAILED+=("$BASE_STRAT"); continue
+            fi
+
+            touch "strategies/${BASE_STRAT}/.metadata_generated"
+            echo "$BASE_STRAT" >> /tmp/done.list
+            echo "✅ $META_FILE"
+            cat "$META_FILE"; echo
+          done
+
+          # استراتژی‌های موفق از missing_metadata.flag حذف می‌شوند تا loop_analysis ردشان نکند
+          if [ -f missing_metadata.flag ] && [ -s /tmp/done.list ]; then
+            grep -vxF -f /tmp/done.list missing_metadata.flag > /tmp/flag.new || true
+            cp /tmp/flag.new missing_metadata.flag
+          fi
+
+          git add -A -- strategies
+          [ -f missing_metadata.flag ] && git add missing_metadata.flag
+          if git diff --cached --quiet; then
+            echo "ℹ️ تغییری برای commit نیست."
+          else
+            git commit -q -m "generate strategy metadata"
+            PUSHED=false
+            for attempt in $(seq 1 10); do
+              if git pull --rebase && git push; then PUSHED=true; break; fi
+              git rebase --abort 2>/dev/null || true
+              sleep $((RANDOM % 10 + 3))
+            done
+            if [ "$PUSHED" != true ]; then echo "❌ push ناموفق بود."; exit 1; fi
+          fi
+
+          if [ "${#FAILED[@]}" -gt 0 ]; then
+            echo "❌ ناموفق‌ها: ${FAILED[*]}"; exit 1
+          fi
